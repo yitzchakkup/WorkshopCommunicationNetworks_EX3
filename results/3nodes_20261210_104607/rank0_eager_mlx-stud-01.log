@@ -1,0 +1,28 @@
+Listening for LEFT neighbor on port 18515...
+Connecting to RIGHT neighbor at 10.128.128.212:18515...
+Rank 0 of 3 successfully formed the RDMA Ring!
+Skipping demo: 20 elements not divisible by 3 nodes.
+
+=== Ring All-Reduce benchmark: 3 nodes, TYPE_INT, OP_SUM, eager ===
+      Size        Bytes   Elements   Iters  Avg time (us)  Throughput MB/s  Check
+---------------------------------------------------------------------------------
+      12 B           12          3    1000          12.99             0.88     OK
+      24 B           24          6    1000          12.71             1.80     OK
+      60 B           60         15    1000          12.86             4.45     OK
+     120 B          120         30    1000          14.24             8.04     OK
+     252 B          252         63    1000          14.62            16.44     OK
+     504 B          504        126    1000          14.81            32.45     OK
+    1020 B         1020        255    1000          15.28            63.65     OK
+   1.99 KB         2040        510    1000          16.25           119.76     OK
+   4.00 KB         4092       1023    1000          21.15           184.55     OK
+   7.99 KB         8184       2046    1000          25.86           301.87     OK
+  16.00 KB        16380       4095    1000          34.42           453.79     OK
+  31.99 KB        32760       8190    1000          47.99           651.03     OK
+  64.00 KB        65532      16383    1000          74.94           833.94     OK
+ 127.99 KB       131064      32766    1000         121.89          1025.42     OK
+ 256.00 KB       262140      65535    1000         220.93          1131.56     OK
+ 511.99 KB       524280     131070    1000         414.44          1206.44     OK
+1024.00 KB      1048572     262143     605         829.35          1205.76     OK
+---------------------------------------------------------------------------------
+Throughput = message size / average time per all-reduce (MB = 2^20 bytes).
+Results written to allreduce_results_3nodes_eager_20261210_104607.csv

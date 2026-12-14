@@ -1,0 +1,13 @@
+Connecting to RIGHT neighbor at 10.128.128.213:18515...
+Listening for LEFT neighbor on port 18515...
+Rank 1 of 4 successfully formed the RDMA Ring!
+
+=== Node 1: BEFORE ALL-REDUCE ===
+   8   65   29   82   72    3   55   16   25   51 
+   8   88    2   72   44   74   59   78   79   92 
+=====================
+
+=== Node 1: AFTER ALL-REDUCE ===
+ 128  317  304  204  204  128  167  218  175  217 
+ 210  292  199  296  240  225  198  194  212  193 
+=====================

@@ -1,44 +1,54 @@
-# Exercise 3 – Ring All-Reduce over RDMA: Implementation Report
+# Exercise 3 – Ring All-Reduce over RDMA: Eager vs. Rendezvous
 
 ## 1. Overview
 
-This exercise implements a distributed All-Reduce collective communication primitive over InfiniBand using the Verbs API. The operation combines data from all participating nodes (at least 2, tested with 2, 3 and 4) by applying a reduction operation (SUM, MAX, or MIN) over integer, float, or double arrays, and delivers the identical result to every node. The implementation decomposes All-Reduce into two canonical phases: **Reduce-Scatter** and **All-Gather**, arranged in a logical ring topology, with pipelining applied to the Reduce-Scatter phase to overlap communication and computation.
+This exercise implements a distributed All-Reduce collective over InfiniBand using the Verbs API. Data from all participating nodes (at least 2, tested with 2, 3 and 4) is combined with a reduction operation (SUM, MAX or MIN) over integer, float or double arrays, and every node gets the same result. All-Reduce is decomposed into **Reduce-Scatter** followed by **All-Gather** on a logical ring.
+
+The implementation compares two ways of moving data between neighbors. Both run on **one segmented, pipelined ring engine** and differ only in how a single piece of data reaches the right neighbor:
+
+| | Eager | Rendezvous |
+|---|---|---|
+| Sender | `IBV_WR_SEND` straight from the user's buffer, once it holds a **credit** (a free bounce slot at the receiver) | waits for a **CTS** ("clear to send") from the receiver, then `IBV_WR_RDMA_WRITE_WITH_IMM` straight from the user's buffer |
+| Where the data lands | one of the receiver's 8 pre-posted, registered bounce slots | its **final place in the receiver's `recvbuf`**, at the address given in the CTS |
+| Receiver, Reduce-Scatter | `recvbuf = sendbuf OP slot` | `recvbuf = sendbuf OP recvbuf` (in place) |
+| Receiver, All-Gather | copies slot → `recvbuf` | nothing: the data is already in place |
+| Control traffic | one zero-byte SEND (credit) back per piece | one 16-byte inline SEND (CTS) back per piece |
+
+The protocol is chosen per run (`./rdma_allreduce ... [eager|rndv]`, default `rndv`), and all ranks must use the same one.
 
 ---
 
 ## 2. Ring Topology Design
 
-Each node is assigned an integer rank (0 through N−1). The ring is formed by connecting every node to exactly two neighbors:
+Each node gets an integer rank (0 through N−1) and connects to two neighbors:
 
-- **Right neighbor**: the node at rank `(my_rank + 1) % N` — data is sent to this node.
-- **Left neighbor**: the node at rank `(my_rank - 1 + N) % N` — data is received from this node.
+- **Right neighbor**: rank `(my_rank + 1) % N`. Data is sent to this node.
+- **Left neighbor**: rank `(my_rank - 1 + N) % N`. Data is received from this node.
 
-This arrangement creates a directed ring where data tokens flow in one direction (left → right), completing a full circuit over N−1 steps. This is the standard basis for bandwidth-optimal ring All-Reduce algorithms.
+Data flows in one direction (left → right). **Control messages (eager credits, rendezvous CTSs) flow the other way (right → left) over the same RC connections.** RC queue pairs are bidirectional, so this needs no extra QPs.
 
-To support bidirectional RDMA signaling while keeping the send/receive directions clean, **two Queue Pairs (QPs) are created per node**:
-
-| QP | Direction | Purpose |
+| QP | Send queue | Receive queue |
 |----|-----------|---------|
-| `left_qp`  | Receives | Accepts data arriving from the left neighbor |
-| `right_qp` | Sends    | Pushes data out to the right neighbor |
+| `left_qp`  | credits / CTSs to the left neighbor | 8 data slots (eager data; for rendezvous, only the immediate of each write) |
+| `right_qp` | data to the right neighbor | 8 control slots (credits / CTSs from the right neighbor) |
 
-Both QPs share a single Completion Queue (CQ). This simplifies polling: any call to `ibv_poll_cq` can drain completions from both QPs without needing to distinguish sources.
+Both QPs share one Completion Queue (CQ). Every work request carries its kind in `wr_id` (`WR_DATA_RECV`, `WR_CTRL_RECV`, `WR_DATA_SEND`, `WR_CTRL_SEND`), and completions are dispatched on it.
 
 ---
 
 ## 3. Connection Establishment
 
-Establishing an RDMA Reliable Connection (RC) requires exchanging QP numbers, LIDs (Local Identifiers), remote memory addresses, and remote keys before the hardware QPs can transition to the Ready-to-Send state. Since RDMA has no built-in bootstrapping layer, this exchange is done out-of-band (OOB) over TCP.
+An RDMA Reliable Connection (RC) needs QP numbers, LIDs and PSNs from both sides before the QPs can reach the Ready-to-Send state. RDMA has no bootstrapping layer of its own, so this exchange is done out-of-band (OOB) over TCP.
 
 ### 3.1 RDMA Resources Allocated
 
-Before any TCP exchange, each node allocates its RDMA resources in the following order:
+Each node allocates, in order:
 
-1. **IB device and active port** – The code iterates over all available InfiniBand devices and selects the first port in `IBV_PORT_ACTIVE` state.
-2. **Protection Domain (PD)** – A PD scopes all subsequent memory registrations and QPs.
-3. **Memory Region (MR)** – A `MAX_BUF_SIZE` buffer (4 MB by default, overridable with `make MAX_BUF_SIZE=...`) is registered with `IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ`, granting both local and remote processes the right to read and write into this buffer. The resulting `lkey` and `rkey` are used in all subsequent RDMA operations.
-4. **Completion Queue (CQ)** – Depth 200, shared by both QPs.
-5. **Two QPs** (`left_qp`, `right_qp`) – Created in `IBV_QPT_RC` (Reliable Connection) mode, then immediately transitioned to `IBV_QPS_INIT`.
+1. **IB device and active port**: the first port in `IBV_PORT_ACTIVE` state.
+2. **Protection Domain (PD)**.
+3. **Memory Region (MR)**: a small internal buffer of 8 × 64 KB data slots plus 8 × 16 B control slots (about 512 KB), registered with `LOCAL_WRITE | REMOTE_WRITE | REMOTE_READ`. Unlike the previous version, its size does **not** depend on the message size, and the user's data is no longer copied into it (see Section 6).
+4. **Completion Queue (CQ)**: depth 200, shared by both QPs.
+5. **Two QPs** (`left_qp`, `right_qp`) in `IBV_QPT_RC` mode, with `max_inline_data = sizeof(struct cts)` so CTSs can be sent inline.
 
 ### 3.2 Out-of-Band (TCP) Coordinate Exchange
 
@@ -54,167 +64,137 @@ struct rdma_dest {
 };
 ```
 
-All fields are serialized using network byte order (`htonl`, `htobe64`, etc.) to ensure portability across machines.
+All fields are sent in network byte order. Each node does two pairwise exchanges:
 
-Each node participates in two pairwise exchanges:
+- **With the left neighbor** (`exchange_with_left`): the node is the **TCP server**. It reads the left neighbor's `rdma_dest`, then sends its own (advertising `left_qp`).
+- **With the right neighbor** (`exchange_with_right`): the node is the **TCP client**. It sends its own `rdma_dest` (advertising `right_qp`), then reads the right neighbor's.
 
-**Exchange with LEFT neighbor** (`exchange_with_left`):
-- The current node acts as **TCP server**: binds, listens, and accepts a connection on the OOB port.
-- It first reads the left neighbor's `rdma_dest` from the socket.
-- It then sends its own `rdma_dest` (advertising `left_qp->qp_num` so the left neighbor can target the correct QP).
-
-**Exchange with RIGHT neighbor** (`exchange_with_right`):
-- The current node acts as **TCP client**: connects to the right neighbor's IP and OOB port.
-- It first sends its own `rdma_dest` (advertising `right_qp->qp_num`).
-- It then reads the right neighbor's `rdma_dest`.
+The rendezvous protocol does not use the exchanged `vaddr`/`rkey`: every CTS carries the address and key of the receiver's `recvbuf` for that call.
 
 ### 3.3 Deadlock Avoidance
 
-A naive approach where every node listens before connecting would deadlock (or at minimum serialize) because all nodes block on `accept()` simultaneously. The solution uses **rank parity to interleave server/client roles**:
+If every node listened before connecting, all nodes would block in `accept()`. Roles are interleaved by **rank parity**:
 
-- **Even-rank nodes**: listen for the left neighbor first, then connect to the right.
-- **Odd-rank nodes**: connect to the right neighbor first, then listen for the left.
-
-This ensures that for every pair of adjacent nodes, one is always in client mode and one in server mode at any given moment, eliminating any circular wait.
+- **Even ranks**: listen for the left neighbor first, then connect to the right.
+- **Odd ranks**: connect to the right neighbor first, then listen for the left.
 
 ### 3.4 QP State Transitions
 
-After the TCP exchange, each QP is driven through the standard RC state machine:
+Each QP goes through `RESET → INIT → RTR → RTS`:
 
-```
-RESET → INIT → RTR → RTS
-```
+- **INIT**: port number, pkey index, access flags.
+- **RTR**: remote QPN, LID, path MTU (1024), receive PSN, `min_rnr_timer = 1`.
+- **RTS**: send PSN, timeout, retry count and RNR retry count (7).
 
-- **INIT**: Sets port number, pkey index, and access flags.
-- **RTR** (Ready to Receive): Sets the remote QP number, LID, path MTU, receive PSN, and address handle targeting the remote node's `lid`. The QP is now able to receive incoming messages.
-- **RTS** (Ready to Send): Sets the local send PSN, timeout, retry counts, and RNR retry count. The QP is now fully operational.
+### 3.5 Pre-Posted Receives and the Hardware-Ready Barrier
 
-All four QPs (two per node — `left_qp` and `right_qp`) are transitioned to RTS before any data movement begins.
+**Before** the barrier, each node posts all its receives: 8 data receives on `left_qp` and 8 control receives on `right_qp`. A neighbor's first message therefore always finds a posted receive. In the previous version, receives were posted just in time and a SEND could arrive before them, which forced an RNR back-off (Section 9.5).
 
-### 3.5 Pairwise Hardware-Ready Barrier
-
-Even after all QPs are in RTS, a brief TCP barrier is performed to ensure all nodes are synchronized before the first RDMA operation is issued. Each node:
-
-1. Sends a 1-byte `READY` token to both neighbors over the existing TCP sockets.
-2. Reads a 1-byte `READY` token from both neighbors.
-
-Only after both tokens are received are the TCP sockets closed. This guarantees that no node begins issuing RDMA operations before all ring members have their QPs in RTS, preventing race conditions in the first communication step.
+Then each node sends a 1-byte `READY` to both neighbors over TCP and waits for both neighbors' `READY`. No node starts RDMA traffic before the whole ring is in RTS with its receives posted.
 
 ---
 
-## 4. Reduce-Scatter Phase with Pipelining
+## 4. Pipelined Ring Schedule
 
 ### 4.1 Algorithm
 
-The input array of `count` elements is divided evenly into `N` chunks, one per node. Each chunk has `chunk_elems = count / N` elements. Over `N−1` steps, each node:
+The `count` elements are split into `N` chunks of `count / N` elements. One call runs **2(N−1) steps**. At step `s`, rank `r`:
 
-1. Sends one chunk clockwise to its right neighbor.
-2. Receives one chunk from its left neighbor.
-3. Reduces (adds, takes max, or takes min) the received chunk into its local copy of that chunk.
+- sends chunk `(r − s) mod N` to the right (step 0 from `sendbuf`, later steps from `recvbuf`);
+- receives chunk `(r − s − 1) mod N` from the left.
 
-After `N−1` steps, each node holds the fully-reduced result for exactly one chunk (its "owned" chunk).
+The first N−1 steps are **Reduce-Scatter**: what arrives is reduced as `recvbuf[c] = sendbuf[c] OP incoming`. After them, rank `r` holds chunk `(r + 1) mod N` fully reduced. The last N−1 steps are **All-Gather**: what arrives is final and only has to end up in `recvbuf`. Both phases use the same loop and the same protocol.
 
-### 4.2 Double-Buffered Pipeline
+### 4.2 Segment Pipelining
 
-Without pipelining, each step would serialize: post receive → wait → reduce → post send → wait. This is wasteful because the network hardware sits idle during computation and vice versa.
+Each chunk is cut into pieces of at most `SEG_SIZE` = 64 KB, so a chunk is `nseg = ⌈chunk_bytes / 64 KB⌉` pieces, and the loop runs over `2(N−1) × nseg` (step, piece) pairs. For each piece:
 
-The implementation uses **double-buffered pipelining** to overlap the three activities:
+1. **Send window**: wait until fewer than `nseg` of our own sends are still incomplete (at most one step's worth in flight).
+2. **Flow control**: wait for a credit (eager) or a CTS (rendezvous) from the right neighbor (Section 5).
+3. **Send** the piece from the user's buffer, with no staging copy.
+4. **Wait** for the same piece of this step from the left neighbor.
+5. **Reduce** it (Reduce-Scatter), or for eager copy it out of the bounce slot (All-Gather).
+6. **Free the slot**: repost its receive and, for eager, return a credit to the left neighbor.
+7. **Rendezvous only**: send the CTS for the piece one step ahead.
 
-```
-Step k:   [ Receive k ] [ Send k ] concurrent with...
-Step k+1:     [ Reduce k ] [ Receive k+1 ] [ Send k+1 ]
-```
+Piece `j` of step `s+1` leaves as soon as piece `j` of step `s` has been reduced, while piece `j+1` is still arriving. Communication and reduction therefore overlap at piece granularity rather than chunk granularity. The old code instead reduced a whole chunk before posting the next send.
 
-Two scratch receive buffers are allocated at the end of the registered MR:
+The send window (step 1) also protects `recvbuf`: a region we sent from comes back to us at least two steps later. With at most one step of sends in flight, our send from it has completed before we let the neighbor overwrite it (CTS) or overwrite it ourselves.
 
-```
-[  main data (N chunks)  ][ scratch_buf[0] ][ scratch_buf[1] ][ sync_byte ]
-```
+Before returning, `pg_all_reduce` waits for all its sends to complete, because the NIC reads the user's buffers directly.
 
-The pipeline operates as follows:
+### 4.3 Progress Engine
 
-**Priming (Step 0)**:
-- Post the first receive into `scratch_buf[0]`.
-- Post the first send (node's own chunk).
-- Both are in flight simultaneously.
-
-**Main loop (Steps 1 through N−1)**:
-
-For each step:
-
-1. **Poll** for the previous step's receive completion and send completion.
-2. **Post the next receive** (into `scratch_buf[step % 2]`) immediately — this starts the next network transfer while computation happens below.
-3. **Reduce** the data that just arrived in `scratch_buf[(step-1) % 2]` into the appropriate chunk in the main buffer.
-4. **Post the next send** of the just-reduced chunk — this chunk is now available for the right neighbor to reduce further.
-
-Steps 2, 3, and 4 of iteration `k` overlap with the network transfer initiated in step 2. The alternating `step % 2` index on the scratch buffers ensures that while one buffer is being reduced (step 3), the other is being written to by the network (step 2), with no conflict.
-
-### 4.3 Transport Used
-
-Reduce-Scatter uses **IBV_WR_SEND / ibv_post_recv**: a two-sided operation where the receiver must have posted a receive buffer before the sender issues the send. This is appropriate here because the receiver (each node's `left_qp`) does not know in advance at which address the sender will write — the sender is the one choosing what to send, and the receiver buffers into scratch space before inspecting the data.
+All waiting goes through `progress()`. It polls up to 16 completions at a time and updates six counters (`data_recvd/used`, `ctrl_recvd/used`, `sends_posted/done`). Receive queues are FIFO, so each counter also says which slot comes next (`slot = counter mod 8`). Completion detection is still busy-polling.
 
 ---
 
-## 5. All-Gather Phase with RDMA Write (Zero-Copy)
+## 5. Eager and Rendezvous Protocols
 
-### 5.1 Algorithm
+### 5.1 Eager with Credit-Based Flow Control
 
-After Reduce-Scatter, each node holds the final reduced value for one chunk. All-Gather disseminates every chunk to all nodes. Over `N−1` steps, each node broadcasts its owned chunk (and previously received chunks) clockwise around the ring.
+**A credit is one posted receive slot at the receiver.** Each node starts with 8 credits toward its right neighbor (its 8 pre-posted data slots), and may post a data SEND only while `sends_posted − credits_returned < 8`.
 
-### 5.2 RDMA Write for Zero-Copy
+When the receiver has finished with a slot (reduced from it, or copied it to `recvbuf`), it reposts the slot's receive and sends a **zero-byte SEND** back on `left_qp`: one credit. The sender's `progress()` reposts the control receive as soon as the credit arrives, since a credit carries no data.
 
-The All-Gather phase uses **IBV_WR_RDMA_WRITE** — a one-sided operation where the sender places data directly into the remote node's registered buffer at a known remote virtual address. No matching receive needs to be posted at the destination; the data lands in-place without any CPU involvement on the receiver side.
+As a result, an eager data SEND never arrives at an empty receive queue. There are at most 8 credits in flight per link, which matches the 8 control receives.
 
-The remote virtual address is computed precisely:
+Eager's one unavoidable copy is in All-Gather: the data lands in a bounce slot and has to be moved into `recvbuf`. In Reduce-Scatter the reduction reads straight from the slot, so it costs no extra copy.
+
+### 5.2 Rendezvous with Receiver-Initiated CTS
+
+In MPI point-to-point, a rendezvous starts with an RTS from the sender because the receiver doesn't know the message size. In a collective, the receiver already knows exactly which piece comes next, how large it is, and where it belongs. So the **receiver** opens the handshake:
 
 ```c
-remote_vaddr = handle->right_remote_dest.vaddr + (send_chunk_idx * chunk_bytes);
+struct cts { uint64_t addr; uint32_t rkey; uint32_t pad; };
 ```
 
-Because all nodes share the same buffer layout (the main data starts at offset 0 within each node's MR), and every node exchanged its `vaddr` during connection setup, each sender knows exactly where in the right neighbor's buffer to write each chunk.
+- On entering the call, each node sends `nseg` CTSs to its left neighbor, one step's worth. Each points to the **final position of that piece in its own `recvbuf`**.
+- The left neighbor writes the piece with `RDMA_WRITE_WITH_IMM` to that address. The immediate consumes one data receive at the receiver, which is how the receiver learns the piece has arrived. The receive has no payload; the data is already in `recvbuf`.
+- In Reduce-Scatter the receiver reduces in place (`recvbuf = sendbuf OP recvbuf`). In All-Gather it has nothing to do.
+- Once piece `k` is done, the receiver sends the CTS for piece `k + nseg`. CTSs therefore stay one step ahead, and for large chunks the sender never waits for a CTS round trip between pieces.
+- CTSs are 16 bytes and sent inline. The sender reposts a control receive once it has used a CTS.
 
-This avoids a CPU-to-CPU copy at the receiver: the data from the RDMA Write lands directly at its final destination in `recvbuf`'s layout, satisfying the "large message zero-copy" requirement.
+Because the data is written straight into `recvbuf`, rendezvous requires `sendbuf != recvbuf`, and the call checks this.
 
-### 5.3 Synchronization Signal
+### 5.3 Registering the User's Buffers
 
-RDMA Write is silent at the destination — the remote CPU receives no notification when the write completes. A 1-byte **synchronization signal** is therefore sent over the two-sided `right_qp` to notify the right neighbor that the RDMA Write for this step has been issued. Each All-Gather step does three things concurrently:
-
-1. Post a receive for the 1-byte sync signal from the left neighbor.
-2. Post the RDMA Write of the chunk data to the right neighbor.
-3. Post a 1-byte send (sync signal) to the right neighbor.
-
-Then wait for all three completions before advancing. The sync signal acts as a lightweight sequencing primitive that ensures a node does not proceed to the next step before both the data arrival (RDMA Write from the left) and the send (RDMA Write to the right) have completed.
+Both protocols send directly from the user's buffers, and rendezvous also writes directly into `recvbuf`, so these buffers must be registered. `ibv_reg_mr` costs far more than a small all-reduce, so registrations are kept in an **8-entry cache** (`mr_cache`) of the most recent buffers. A hit means the cached region contains the requested range. On a miss the next entry is replaced round-robin, except the send buffer's MR that the same call still needs. The cache assumes that a cached buffer is not freed and its address reused while the handle is open. All cached MRs are deregistered in `pg_close`.
 
 ---
 
 ## 6. Buffer Memory Layout
 
-All RDMA-accessible memory lives in a single registered buffer of `MAX_BUF_SIZE` bytes (4 MB by default) (`handle->buf`). The layout during `pg_all_reduce` is:
+The internal registered buffer (`handle->buf`) holds only slots, never the message:
 
 ```
 Offset 0:
-┌────────────────────────────────────────────────────┐
-│  Chunk 0  │  Chunk 1  │  ...  │  Chunk N-1        │  ← main data (N * chunk_bytes)
-├───────────┼───────────┤
-│ scratch[0]│ scratch[1]│  sync │                   │  ← reduce-scatter scratch + sync byte
-└───────────┴───────────┴───────┴───────────────────┘
+┌──────────┬──────────┬─────┬──────────┬────────┬────────┬─────┬────────┐
+│ slot 0   │ slot 1   │ ... │ slot 7   │ ctrl 0 │ ctrl 1 │ ... │ ctrl 7 │
+│ 64 KB    │ 64 KB    │     │ 64 KB    │ 16 B   │ 16 B   │     │ 16 B   │
+└──────────┴──────────┴─────┴──────────┴────────┴────────┴─────┴────────┘
+  eager data slots (receive queue of left_qp)   credits / CTSs (receive queue of right_qp)
 ```
 
-This single-registration design avoids the overhead of registering additional memory regions at runtime, keeps all RDMA keys consistent, and allows RDMA Write to target precise offsets within the main data region.
+The previous version copied the message into a 4 MB registered buffer (`memcpy` in, then `memcpy` out to `recvbuf`), which also capped the message at about 1–2 MB. Now:
+
+- No copy into or out of an internal buffer on the send side or at the end of the call.
+- Eager copies only in All-Gather (slot → `recvbuf`); rendezvous never copies.
+- The largest message is set by `MAX_MSG_SIZE` = 1 MB, so that on 2 nodes a chunk (512 KB = 8 pieces) fits the 8 control slots that hold one step of CTSs.
 
 ---
 
 ## 7. API Design
 
-The public interface matches the exercise specification:
-
 | Function | Description |
 |----------|-------------|
-| `connect_process_group(servername, rank, num_nodes, pg_handle, oob_port)` | Allocates RDMA resources, establishes ring connections via TCP OOB exchange, brings all QPs to RTS, and synchronizes all nodes. |
-| `pg_all_reduce(sendbuf, recvbuf, count, datatype, op, pg_handle)` | Executes the two-phase ring All-Reduce: pipelined Reduce-Scatter followed by RDMA Write All-Gather. |
-| `pg_close(pg_handle)` | Destroys all QPs, CQ, MR, PD, and device context; frees all memory. |
+| `connect_process_group(servername, rank, num_nodes, pg_handle, oob_port, rndv)` | Allocates RDMA resources, connects the ring via the TCP OOB exchange, brings the QPs to RTS, posts all receives, and synchronizes the nodes. `rndv` selects rendezvous (1) or eager (0). |
+| `pg_all_reduce(sendbuf, recvbuf, count, datatype, op, pg_handle)` | Runs the pipelined 2(N−1)-step ring with the selected protocol. `count` must be divisible by N, and the message is at most 1 MB. |
+| `pg_close(pg_handle)` | Deregisters the cached user MRs, destroys the QPs, CQ, MR, PD and device context, and frees all memory. |
 
-The opaque `pg_handle` passed between calls is internally a `struct pg_handle_t` that carries all RDMA objects, remote destination metadata, rank, and node count. Callers treat it as a `void *`, keeping the API clean.
+`connect_process_group` takes `rank`, `num_nodes` and `oob_port` in addition to the PDF's arguments, because the ring needs every rank to know its position and a fixed TCP port. It also takes `rndv` to select the protocol. The opaque `pg_handle` is a `struct pg_handle_t` that callers treat as `void *`.
+
+The test program is `./rdma_allreduce <rank> <right_ip> <num_nodes> [oob_port] [max_bytes] [csv_path] [eager|rndv]`.
 
 ---
 
@@ -222,14 +202,16 @@ The opaque `pg_handle` passed between calls is internally a `struct pg_handle_t`
 
 | Decision | Choice Made | Rationale |
 |----------|-------------|-----------|
-| Ring QP model | Two QPs per node (left/right) | Cleanly separates send/receive paths; avoids self-loop QP |
+| Ring QP model | Two RC QPs per node; data left → right, control right → left on the same QPs | No extra QPs; RC is bidirectional |
 | OOB bootstrap | TCP with rank-parity ordering | Simple, reliable; parity interleaving prevents deadlock |
-| Reduce-Scatter transport | Two-sided SEND/RECV | Receiver controls buffer; correct for scatter into scratch space |
-| Reduce-Scatter pipelining | Double-buffered with next-recv posted before compute | Overlaps network and CPU; doubles effective bandwidth utilization |
-| All-Gather transport | One-sided RDMA WRITE | Zero-copy; data lands in-place at final destination |
-| All-Gather synchronization | 1-byte TCP-style send over RDMA | Lightweight; notifies receiver without extra memory registration |
-| Completion detection | Busy-poll (`ibv_poll_cq`) | Lowest latency; appropriate for HPC workloads |
-| Supported types | INT, FLOAT, DOUBLE × SUM, MAX, MIN | Matches exercise `DATATYPE` and `OPERATION` enumerations |
+| Receives | All posted before the READY barrier, reposted as soon as a slot is freed | A first message never meets an empty receive queue |
+| Eager flow control | Credits = free bounce slots, returned with zero-byte SENDs | Bounded memory; no RNR back-off |
+| Rendezvous | Receiver-initiated CTS + `RDMA_WRITE_WITH_IMM` into `recvbuf` | Zero copy; the immediate signals arrival; a collective needs no RTS |
+| CTS window | One step's worth (`nseg`) ahead | Hides the CTS round trip between pieces of large chunks |
+| Pipelining | 64 KB pieces, one loop over (step, piece) for both phases | Overlaps transfer and reduction at piece granularity |
+| User memory | Sent from / written to directly; MRs kept in an 8-entry cache | No staging copies; registration cost paid once per buffer |
+| Completion detection | Busy-poll, batched (16), dispatched by `wr_id` | Lowest latency; correct with mixed completions on one CQ |
+| Supported types | INT, FLOAT, DOUBLE × SUM, MAX, MIN | Matches the exercise's `DATATYPE` and `OPERATION` enums |
 
 ---
 
@@ -237,60 +219,83 @@ The opaque `pg_handle` passed between calls is internally a `struct pg_handle_t`
 
 ### 9.1 Setup and Methodology
 
-The benchmark is built into `rdma_allreduce` and driven by `run_benchmark.sh all`, which runs rings of 2, 3 and 4 nodes on `mlx-stud-01` … `mlx-stud-04` (rank *i* on `mlx-stud-0(i+1)`). The numbers below come from the run in `results/all_20261015_144736/`.
+`run_benchmark.sh <N>` builds the program on the nodes and runs a ring of N nodes on `mlx-stud-01` … `mlx-stud-0N` (rank *i* on `mlx-stud-0(i+1)`). For every ring size it runs the full sweep twice, as two separate launches: first **eager**, then **rendezvous**. It then plots both into `throughput.png`. The numbers below come from these runs (10 Dec):
+
+| Ring | Results folder |
+|---|---|
+| 2 nodes | `results/2nodes_20261210_105718/` |
+| 3 nodes | `results/3nodes_20261210_104607/` |
+| 4 nodes | `results/4nodes_20261210_131911/` |
+
+The 4-node run used the final build of the code in this branch. The 2- and 3-node runs were made earlier the same day, with an earlier build of the same eager/rendezvous engine. The other `results/*_20261210_*` folders are repeat 4-node runs from the same session. Two of them, `101853` and `102108`, still have the old single-protocol CSV format.
 
 - **Operation**: `TYPE_INT`, `OP_SUM`.
-- **Message sizes**: powers of two, rounded down to a multiple of `N` integers so that every node gets an equal chunk (for example, the "16 B" row of the 3-node ring is really 12 B). The sweep stops at the largest message that fits in the 4 MB registered buffer together with the two scratch chunks and the sync byte: 1 MB for 2 nodes and 2 MB for 3 and 4 nodes.
-- **Timing**: 5 warm-up calls, then a timed loop sized to take about 0.5 s (between 5 and 1000 iterations). Each rank measures its own average time per call, and the reported time is the **slowest rank's** average, gathered with an `OP_MAX` all-reduce.
-- **Bandwidth**: algorithm bandwidth `AlgBW = bytes × 8 / time`; bus bandwidth `BusBW = AlgBW × 2(N−1)/N`, the data each link actually carries in a ring all-reduce, which makes rings of different sizes comparable.
-- **Correctness**: every node fills `sendbuf[i] = rank + (i mod 1000)` and checks after every size that `recvbuf[i] = N(N−1)/2 + N·(i mod 1000)`. All sizes on all ring sizes passed with 0 wrong elements.
+- **Message sizes**: powers of two from 4 B to 1 MB, rounded down to a multiple of N integers so every node gets an equal chunk. For example, the "16 B" row of the 3-node ring is really 12 B, and its "1 MB" row is 1,048,572 B.
+- **Timing**: first, 20 warm-up calls at the largest size, which pay one-time costs such as page faults and registering the buffers. Then, per size, 10 warm-up calls and a timed loop sized to about 0.5 s (100–1000 iterations). The reported time is the **slowest rank's** average, gathered with an `OP_MAX` all-reduce.
+- **Throughput**: `message bytes / time per all-reduce`, in MB/s (MB = 2²⁰ bytes). For per-link traffic, multiply by 2(N−1)/N: each link carries that fraction of the message in a ring all-reduce.
+- **Correctness**: every node fills `sendbuf[i] = rank + (i mod 1000)` and checks after every size that `recvbuf[i] = N(N−1)/2 + N·(i mod 1000)`. **Every size, on every ring size and with both protocols, passed with 0 wrong elements.**
 
-### 9.2 Bandwidth
+### 9.2 Throughput
 
-![Algorithm and bus bandwidth vs. message size for 2, 3 and 4 nodes](results/all_20261015_144736/comparison.png)
+![Eager vs rendezvous throughput, 2 nodes](results/2nodes_20261210_105718/throughput.png)
 
-*Figure 1 – Algorithm bandwidth (left) and bus bandwidth (right) against message size. For N = 2 the factor 2(N−1)/N is 1, so the two are equal.*
+*Figure 1 – 2 nodes: throughput against message size, eager (orange) and rendezvous (blue).*
+
+![Eager vs rendezvous throughput, 3 nodes](results/3nodes_20261210_104607/throughput.png)
+
+*Figure 2 – 3 nodes.*
+
+![Eager vs rendezvous throughput, 4 nodes](results/4nodes_20261210_131911/throughput.png)
+
+*Figure 3 – 4 nodes.*
+
+Peak throughput (at 512 KB–1 MB):
+
+| Ring | Eager (MB/s) | Rendezvous (MB/s) | Rendezvous per-link (Gb/s) |
+|---|---:|---:|---:|
+| 2 nodes | 1,590 | 1,717 | 14.4 |
+| 3 nodes | 1,206 | 1,443 | 16.1 |
+| 4 nodes | 1,006 | 1,172 | 14.7 |
 
 ### 9.3 Latency
 
-![Average time per all-reduce vs. message size, log scale](results/all_20261015_144736/latency.png)
+Small-message time per call (16 B, slowest rank):
 
-*Figure 2 – Average time per all-reduce call (slowest rank), log scale.*
+| Ring | Previous version (main) | Eager | Rendezvous |
+|---|---:|---:|---:|
+| 2 nodes | 9.3 µs | **6.2 µs** | 10.2 µs |
+| 3 nodes | 1,516.6 µs | **13.0 µs** | 21.1 µs |
+| 4 nodes | 1,236.3 µs | **18.6 µs** | 28.7 µs |
 
 ### 9.4 Results Table
 
-| Size | 2 nodes: time (µs) | 2 nodes: BusBW (Gb/s) | 3 nodes: time (µs) | 3 nodes: BusBW (Gb/s) | 4 nodes: time (µs) | 4 nodes: BusBW (Gb/s) |
+| Size | 2 nodes: eager / rndv (µs) | rndv/eager | 3 nodes: eager / rndv (µs) | rndv/eager | 4 nodes: eager / rndv (µs) | rndv/eager |
 |---:|---:|---:|---:|---:|---:|---:|
-| 8 B | 13.9 | 0.005 | — | — | — | — |
-| 16 B | 9.3 | 0.014 | 1,516.6 | 0.000 | 1,236.3 | 0.000 |
-| 32 B | 8.2 | 0.031 | 812.0 | 0.000 | 3,535.5 | 0.000 |
-| 64 B | 9.5 | 0.054 | 2,375.6 | 0.000 | 3,600.4 | 0.000 |
-| 128 B | 12.1 | 0.084 | 1,358.2 | 0.001 | 2,647.6 | 0.001 |
-| 256 B | 10.3 | 0.200 | 1,155.1 | 0.002 | 2,221.7 | 0.001 |
-| 512 B | 10.2 | 0.403 | 2,412.6 | 0.002 | 3,577.7 | 0.002 |
-| 1 KB | 9.4 | 0.867 | 274.6 | 0.040 | 3,420.6 | 0.004 |
-| 2 KB | 10.1 | 1.617 | 1,703.6 | 0.013 | 3,030.3 | 0.008 |
-| 4 KB | 16.7 | 1.966 | 658.1 | 0.066 | 523.1 | 0.094 |
-| 8 KB | 17.0 | 3.860 | 927.3 | 0.094 | 2,781.3 | 0.035 |
-| 16 KB | 22.9 | 5.713 | 1,254.9 | 0.139 | 294.6 | 0.667 |
-| 32 KB | 35.1 | 7.468 | 1,755.0 | 0.199 | 2,124.3 | 0.185 |
-| 64 KB | 83.8 | 6.257 | 1,968.6 | 0.355 | 3,236.6 | 0.243 |
-| 128 KB | 129.1 | 8.119 | 2,227.3 | 0.628 | 3,078.8 | 0.511 |
-| 256 KB | 286.8 | 7.312 | 1,311.8 | 2.132 | 2,900.5 | 1.085 |
-| 512 KB | 517.6 | 8.104 | 2,284.1 | 2.448 | 3,190.7 | 1.972 |
-| 1 MB | 1,579.6 | 5.311 | 2,760.9 | 4.051 | 3,852.3 | 3.266 |
-| 2 MB | — | — | 3,215.7 | 6.956 | 4,794.4 | 5.249 |
+| 16 B | 6.2 / 10.2 | 1.64 | 13.0 / 21.1 | 1.63 | 18.6 / 28.7 | 1.55 |
+| 64 B | 6.2 / 10.3 | 1.65 | 12.9 / 21.1 | 1.64 | 18.6 / 28.7 | 1.54 |
+| 256 B | 7.0 / 10.5 | 1.50 | 14.6 / 21.5 | 1.47 | 21.1 / 29.4 | 1.39 |
+| 1 KB | 7.4 / 10.9 | 1.46 | 15.3 / 21.8 | 1.43 | 22.5 / 30.3 | 1.35 |
+| 4 KB | 9.8 / 12.2 | 1.25 | 21.1 / 24.2 | 1.14 | 25.1 / 33.2 | 1.32 |
+| 16 KB | 17.3 / 18.4 | 1.07 | 34.4 / **32.8** | 0.95 | 38.1 / 42.8 | 1.13 |
+| 32 KB | 27.3 / **25.2** | 0.92 | 48.0 / **42.3** | 0.88 | 58.9 / **56.9** | 0.97 |
+| 64 KB | 46.0 / **39.7** | 0.86 | 74.9 / **62.8** | 0.84 | 89.2 / **80.9** | 0.91 |
+| 256 KB | 159.0 / **146.0** | 0.92 | 220.9 / **191.8** | 0.87 | 256.8 / **230.3** | 0.90 |
+| 1 MB | 628.9 / **584.2** | 0.93 | 829.3 / **692.8** | 0.84 | 993.7 / **853.4** | 0.86 |
 
-*Table 1 – Average time per call and bus bandwidth. "—" means that size was not part of that ring's sweep. Full per-run data, including iteration counts and algorithm bandwidth, is in `results/all_20261015_144736/<N>nodes/allreduce_results.csv`.*
-
-Per-ring charts are also available: [2 nodes](results/all_20261015_144736/2nodes/allreduce_results.png), [3 nodes](results/all_20261015_144736/3nodes/allreduce_results.png), [4 nodes](results/all_20261015_144736/4nodes/allreduce_results.png).
+*Table 1 – Average time per call (slowest rank). A ratio below 1 means rendezvous is faster; bold marks the faster protocol where rendezvous wins. The full sweep, including iteration counts and throughput, is in `eager.csv` / `rndv.csv` in each results folder.*
 
 ### 9.5 Observations
 
-1. **Two nodes behave as expected.** Up to 2 KB the time stays flat at about 8–14 µs, so small messages are bound by per-operation latency. From 4 KB on, bandwidth rises quickly and levels off at about **8.1 Gb/s** (128 KB and 512 KB), where the link is the bottleneck. The drop to 5.3 Gb/s at 1 MB comes from a single measurement and would need repeated runs before drawing conclusions.
+1. **The millisecond stalls of the previous version are gone.** On 3 and 4 nodes, small messages used to take 0.3–3.6 ms, with erratic jumps between neighboring sizes. They now take 13–19 µs (eager), and the time grows smoothly with message size. The previous report suspected RNR back-offs: with three or more nodes, a SEND could arrive before the matching receive was posted. Now every receive is posted before the barrier and reposted as soon as its slot is free, and eager sends only with a credit. A data message therefore never meets an empty receive queue, which fits the stalls disappearing. Eager small-message time grows by about 3.1 µs per ring hop: 6.2 / 13.0 / 18.6 µs for 2 / 4 / 6 sequential hops.
 
-2. **Three and four nodes have a millisecond-scale floor.** Messages of 2 KB and below take 0.3–3.6 ms on 3 and 4 nodes (mostly above 1 ms), roughly 30–380× the 2-node time for the same size, and the times jump erratically between neighboring sizes (on 4 nodes: 16 KB takes 295 µs while 32 KB takes 2,124 µs). This is not a bandwidth limit: the time barely depends on message size until the largest messages. Instead, individual steps are stalling. The likely difference from the 2-node case: there, each node's left and right neighbors are the same node, so the two ranks stay in lockstep. With three or more nodes, a rank can issue its two-sided SEND before its right neighbor has posted the matching RECV, which makes the sender back off and retry (RNR). Lowering `MIN_RNR_TIMER` from 12 (0.64 ms) to 1 (0.01 ms) already helped, but the remaining stalls are much longer than one RNR delay, so the cause is not fully pinned down yet. The lab machines are shared, and each size was timed only 96–506 times on these rings, so some of the noise may also come from outside the benchmark.
+2. **Small messages: eager wins by 1.4–1.65×.** Up to 1 KB, rendezvous costs +4.0 µs on 2 nodes, +8.1 µs on 3 and +10.2 µs on 4. With one piece per chunk, the CTS for step s+1 can only be sent after the receiver has processed step s, and the left neighbor cannot send step s+1 before that CTS arrives. Each step thus waits for a data-then-CTS round trip instead of a one-way transfer. Eager also returns credits, but with 8 slots per link a small call never runs out of credits, so credits are not on the critical path.
 
-3. **Large messages amortize the stall.** As messages grow, the fixed overhead matters less: on 3 nodes bus bandwidth climbs to **6.96 Gb/s** at 2 MB, and on 4 nodes to **5.25 Gb/s**. Both curves are still rising at the end of the sweep, so the 4 MB registered buffer, not the network, sets the limit here. Building with a larger buffer (`make MAX_BUF_SIZE=67108864`) would show where they level off.
+3. **Crossover between 16 KB and 32 KB total.** Rendezvous is faster from 32 KB on every ring size, and on 3 nodes already from 16 KB. There a chunk is several KB, so the transfer time outweighs the CTS round trip, and eager's All-Gather copy out of the bounce slots starts to cost more than rendezvous's control traffic.
 
-4. **Correctness held everywhere.** Every size on every ring returned the exact expected sum on all ranks, including the 3-node sizes, which are not powers of two.
+4. **Large messages: rendezvous wins by 7–20%** (1 MB: 7% on 2 nodes, 20% on 3, 16% on 4). Eager copies the received All-Gather data slot → `recvbuf`, which is (N−1)/N of the message per call: ½ on 2 nodes, ⅔ on 3 and ¾ on 4. This matches the gap being smallest on 2 nodes. Rendezvous moves no bytes with the CPU except the reduction itself.
+
+5. **Compared with the previous version, large messages are 2.5–4.5× faster.** At 1 MB the old code took 1,580 / 2,761 / 3,852 µs on 2 / 3 / 4 nodes; rendezvous now takes 584 / 693 / 853 µs. The gains come from piece-level pipelining, no `memcpy` into and out of a staging buffer, and the stalls being gone. Per-link throughput rises from at most 8.1 Gb/s to 14.4–16.1 Gb/s. The path MTU is still 1024; a larger MTU is a likely next step for large messages.
+
+6. **The curves are flat at 512 KB–1 MB**, so 1 MB is close to the plateau for this configuration. Messages are capped at 1 MB by design (Section 6). Larger messages would need the CTS window to stop being tied to the number of control slots.
+
+7. **The repeat runs agree.** The two other complete 4-node runs (`4nodes_20261210_105403`, `..._112806`) give 18.8–19.0 µs (eager) and 30.2 µs (rendezvous) at 16 B. At 1 MB they give 991–1,003 µs (eager) and 913–917 µs (rendezvous), against 994 / 853 µs in the run reported above. The rendezvous large-message result in the final 4-node run is therefore about 7% better than in the repeats; the ranking and the crossover are the same in all runs.
