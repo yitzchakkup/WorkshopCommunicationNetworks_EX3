@@ -1,0 +1,37 @@
+Listening for LEFT neighbor on port 18515...
+Connecting to RIGHT neighbor at 10.128.128.212:18515...
+Rank 0 of 4 successfully formed the RDMA Ring!
+
+=== Node 0: BEFORE ALL-REDUCE ===
+  14   96   39   75   86   21   19   28   46   92 
+  66   22   85   39   70    6    7   50   34    3 
+=====================
+
+=== Node 0: AFTER ALL-REDUCE ===
+ 241  204  213  287  202  116  232  168  244  306 
+ 232  217  214   84  212  187  117  139  224  173 
+=====================
+
+=== Ring All-Reduce benchmark: 4 nodes, TYPE_INT, OP_SUM, rendezvous ===
+      Size        Bytes   Elements   Iters  Avg time (us)  Throughput MB/s  Check
+---------------------------------------------------------------------------------
+      16 B           16          4    1000          28.72             0.53     OK
+      32 B           32          8    1000          28.73             1.06     OK
+      64 B           64         16    1000          28.74             2.12     OK
+     128 B          128         32    1000          29.02             4.21     OK
+     256 B          256         64    1000          29.42             8.30     OK
+     512 B          512        128    1000          29.73            16.42     OK
+      1 KB         1024        256    1000          30.35            32.18     OK
+      2 KB         2048        512    1000          31.35            62.31     OK
+      4 KB         4096       1024    1000          33.21           117.64     OK
+      8 KB         8192       2048    1000          36.31           215.13     OK
+     16 KB        16384       4096    1000          42.85           364.65     OK
+     32 KB        32768       8192    1000          56.88           549.41     OK
+     64 KB        65536      16384    1000          80.92           772.40     OK
+    128 KB       131072      32768    1000         130.62           956.99     OK
+    256 KB       262144      65536    1000         230.28          1085.65     OK
+    512 KB       524288     131072    1000         429.71          1163.57     OK
+      1 MB      1048576     262144     581         853.36          1171.84     OK
+---------------------------------------------------------------------------------
+Throughput = message size / average time per all-reduce (MB = 2^20 bytes).
+Results written to allreduce_results_4nodes_rndv_20261210_131911.csv

@@ -1,0 +1,28 @@
+Listening for LEFT neighbor on port 18515...
+Connecting to RIGHT neighbor at 10.128.128.212:18515...
+Rank 0 of 3 successfully formed the RDMA Ring!
+Skipping demo: 20 elements not divisible by 3 nodes.
+
+=== Ring All-Reduce benchmark: 3 nodes, TYPE_INT, OP_SUM, rendezvous ===
+      Size        Bytes   Elements   Iters  Avg time (us)  Throughput MB/s  Check
+---------------------------------------------------------------------------------
+      12 B           12          3    1000          21.12             0.54     OK
+      24 B           24          6    1000          21.09             1.09     OK
+      60 B           60         15    1000          21.09             2.71     OK
+     120 B          120         30    1000          21.07             5.43     OK
+     252 B          252         63    1000          21.48            11.19     OK
+     504 B          504        126    1000          21.49            22.37     OK
+    1020 B         1020        255    1000          21.78            44.65     OK
+   1.99 KB         2040        510    1000          22.71            85.66     OK
+   4.00 KB         4092       1023    1000          24.18           161.42     OK
+   7.99 KB         8184       2046    1000          27.85           280.24     OK
+  16.00 KB        16380       4095    1000          32.80           476.21     OK
+  31.99 KB        32760       8190    1000          42.29           738.72     OK
+  64.00 KB        65532      16383    1000          62.79           995.37     OK
+ 127.99 KB       131064      32766    1000         103.95          1202.44     OK
+ 256.00 KB       262140      65535    1000         191.80          1303.44     OK
+ 511.99 KB       524280     131070    1000         356.59          1402.17     OK
+1024.00 KB      1048572     262143     701         692.84          1443.33     OK
+---------------------------------------------------------------------------------
+Throughput = message size / average time per all-reduce (MB = 2^20 bytes).
+Results written to allreduce_results_3nodes_rndv_20261210_104607.csv

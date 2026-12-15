@@ -2,11 +2,6 @@ CC = gcc
 CFLAGS = -Wall -O2 -D_GNU_SOURCE
 LDFLAGS = -libverbs
 
-# Optional: override the registered buffer size, e.g. make MAX_BUF_SIZE=16777216
-ifdef MAX_BUF_SIZE
-CFLAGS += -DMAX_BUF_SIZE=$(MAX_BUF_SIZE)
-endif
-
 # Default target
 all: rdma_allreduce
 
